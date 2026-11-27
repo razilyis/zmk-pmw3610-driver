@@ -1,5 +1,15 @@
 # Development History
 
+## 2026-11-27
+
+### Restore runaway safeguards on Dev-v0.4_inertial-scroll
+
+- `d31c0d0` replaced the driver core and dropped the v0.3 safeguards; this restores them on top of the current engine.
+- Reads hold CS across address/data and wait tSRAD; writes wait tSWW; CS hold delay added; SPI sequences are serialized with a mutex.
+- Motion bursts are used only when MOT is set; FAULT, repeated read failures and an IRQ stuck without MOT restart the sensor.
+- Async init retries failed steps and restarts the sequence with a backoff instead of stopping permanently.
+- `max-motion-delta`, `max-report-delta`, `motion-threshold` and `low-speed-stabilizer` bindings are implemented again (they were silently ignored).
+
 ## 2026-08-17
 
 ### Add Dev-v0.4_inertial-scroll branch for ZMK v0.4 (Zephyr 4.1)

@@ -162,6 +162,114 @@ static void pmw3610_reset_gesture_velocity(struct pixart_data *data) {
   data->last_motion_time = 0;
 }
 
+static int pmw3610_set_interrupt(const struct device *dev, const bool en);
+
+static void pmw3610_reset_micro_motion(struct pixart_data *data) {
+  data->micro_x_pending = 0;
+  data->micro_y_pending = 0;
+  data->micro_x_last_motion_ms = 0;
+  data->micro_y_last_motion_ms = 0;
+  data->micro_x_direction = 0;
+  data->micro_y_direction = 0;
+}
+
+/*
+ * Low-speed stabilizer: hold an isolated +/-1 reversal against an established
+ * direction until it is confirmed, and cancel it if it bounces back. Distance
+ * of genuine motion is preserved.
+ */
+static int16_t pmw3610_stabilize_micro_axis(
+    int16_t value, int16_t *pending, int8_t *direction,
+    int64_t *last_motion_ms, const struct pixart_config *config, int64_t now) {
+  if (*last_motion_ms > 0 &&
+      now - *last_motion_ms > config->low_speed_stabilizer_timeout_ms) {
+    *pending = 0;
+    *direction = 0;
+  }
+
+  if (value == 0) {
+    return 0;
+  }
+
+  *last_motion_ms = now;
+  int8_t value_direction = value > 0 ? 1 : -1;
+
+  if (*direction == 0 || abs(value) > config->low_speed_stabilizer_threshold ||
+      *direction == value_direction) {
+    *pending = 0;
+    *direction = value_direction;
+    return value;
+  }
+
+  if (*pending != 0 &&
+      ((*pending > 0 && value < 0) || (*pending < 0 && value > 0))) {
+    *pending += value;
+    return 0;
+  }
+
+  *pending += value;
+  if (abs(*pending) <= config->low_speed_stabilizer_threshold) {
+    return 0;
+  }
+
+  int16_t stabilized = *pending;
+  *pending = 0;
+  *direction = stabilized > 0 ? 1 : -1;
+  return stabilized;
+}
+
+static void pmw3610_apply_low_speed_stabilizer(const struct device *dev,
+                                               int16_t *x, int16_t *y) {
+  struct pixart_data *data = dev->data;
+  const struct pixart_config *config = dev->config;
+
+  if (!config->low_speed_stabilizer) {
+    return;
+  }
+
+  int64_t now = k_uptime_get();
+  *x = pmw3610_stabilize_micro_axis(*x, &data->micro_x_pending,
+                                    &data->micro_x_direction,
+                                    &data->micro_x_last_motion_ms, config, now);
+  *y = pmw3610_stabilize_micro_axis(*y, &data->micro_y_pending,
+                                    &data->micro_y_direction,
+                                    &data->micro_y_last_motion_ms, config, now);
+}
+
+/*
+ * Restart the sensor from power-up reset. Used after repeated SPI failures,
+ * a FAULT flag or a motion IRQ that stays asserted without MOT data, so a
+ * wedged sensor cannot keep emitting stale or corrupted motion.
+ */
+static void pmw3610_begin_recovery(struct pixart_data *data) {
+  const struct device *dev = data->dev;
+
+  if (!data->ready) {
+    return;
+  }
+
+  LOG_WRN("Restarting PMW3610");
+  data->ready = false;
+  pmw3610_set_interrupt(dev, false);
+  k_work_cancel_delayable(&data->trigger_work);
+  data->dx = 0;
+  data->dy = 0;
+  data->report_error_count = 0;
+  data->no_motion_irq_count = 0;
+  data->no_motion_irq_since_ms = 0;
+  pmw3610_stop_inertia(data);
+  pmw3610_reset_gesture_velocity(data);
+  pmw3610_reset_micro_motion(data);
+#if CONFIG_PMW3610_ALT_REPORT_INTERVAL_MIN > 0
+  data->last_smp_time = 0;
+  data->last_rpt_time = 0;
+#endif
+  data->sw_smart_flag = false;
+  data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
+  data->init_retries = 0;
+  k_work_reschedule(&data->init_work, K_MSEC(CONFIG_PMW3610_ALT_RECOVERY_DELAY_MS));
+}
+
 static void pmw3610_update_inertia_from_motion(
     struct pixart_data *data, const struct pixart_config *config,
     int16_t dx, int16_t dy, int64_t now) {
@@ -301,16 +409,48 @@ static void pmw3610_inertia_work_callback(struct k_work *work) {
   k_work_reschedule(&data->inertia_work, K_MSEC(config->inertial_scroll_interval_ms));
 }
 
+static int pmw3610_write_reg(const struct device *dev, uint8_t addr, uint8_t value);
+
 static int pmw3610_read(const struct device *dev, uint8_t addr, uint8_t *value, uint8_t len) {
 	const struct pixart_config *cfg = dev->config;
+	struct pixart_data *data = dev->data;
+	struct spi_config read_config = cfg->spi.config;
 	const struct spi_buf tx_buf = { .buf = &addr, .len = sizeof(addr) };
 	const struct spi_buf_set tx = { .buffers = &tx_buf, .count = 1 };
-	struct spi_buf rx_buf[] = {
-		{ .buf = NULL, .len = sizeof(addr), },
-		{ .buf = value, .len = len, },
-	};
-	const struct spi_buf_set rx = { .buffers = rx_buf, .count = ARRAY_SIZE(rx_buf) };
-	return spi_transceive_dt(&cfg->spi, &tx, &rx);
+	struct spi_buf rx_buf = { .buf = value, .len = len };
+	const struct spi_buf_set rx = { .buffers = &rx_buf, .count = 1 };
+
+	/*
+	 * PMW3610 needs tSRAD between the address byte and the first data byte
+	 * while CS stays asserted. A single transceive gives no such gap, which
+	 * can shift the burst by a bit on the 3-wire bus and produce garbage
+	 * deltas. Split the transfer, hold CS and the bus, then release.
+	 */
+	read_config.operation |= SPI_HOLD_ON_CS | SPI_LOCK_ON;
+	k_mutex_lock(&data->spi_mutex, K_FOREVER);
+
+	int err = pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
+	if (err) {
+		k_mutex_unlock(&data->spi_mutex);
+		return err;
+	}
+	k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
+
+	err = spi_write(cfg->spi.bus, &read_config, &tx);
+	if (!err) {
+		k_busy_wait(T_SRAD_DELAY_US);
+		err = spi_read(cfg->spi.bus, &read_config, &rx);
+	}
+
+	int release_err = spi_release(cfg->spi.bus, &read_config);
+	int disable_err = pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ,
+	                                    PMW3610_SPI_CLOCK_CMD_DISABLE);
+	k_mutex_unlock(&data->spi_mutex);
+
+	if (err) {
+		return err;
+	}
+	return release_err ? release_err : disable_err;
 }
 
 static int pmw3610_read_reg(const struct device *dev, uint8_t addr, uint8_t *value) {
@@ -322,20 +462,31 @@ static int pmw3610_write_reg(const struct device *dev, uint8_t addr, uint8_t val
 	uint8_t write_buf[] = {addr | SPI_WRITE_BIT, value};
 	const struct spi_buf tx_buf = { .buf = write_buf, .len = sizeof(write_buf), };
 	const struct spi_buf_set tx = { .buffers = &tx_buf, .count = 1, };
-	return spi_write_dt(&cfg->spi, &tx);
+	int err = spi_write_dt(&cfg->spi, &tx);
+	if (!err) {
+		/* PMW3610 requires tSWW before the next SPI command. */
+		k_busy_wait(T_SWW_DELAY_US);
+	}
+	return err;
 }
 
 static int pmw3610_write(const struct device *dev, uint8_t reg, uint8_t val) {
-	pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
-	k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
+    struct pixart_data *data = dev->data;
+    k_mutex_lock(&data->spi_mutex, K_FOREVER);
 
-    int err = pmw3610_write_reg(dev, reg, val);
-    if (unlikely(err != 0)) {
+    int err = pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
+    if (err) {
+        k_mutex_unlock(&data->spi_mutex);
         return err;
     }
-    
-    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
-    return 0;
+    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
+
+    err = pmw3610_write_reg(dev, reg, val);
+    int disable_err =
+        pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
+    k_mutex_unlock(&data->spi_mutex);
+
+    return err ? err : disable_err;
 }
 
 static int pmw3610_set_cpi(const struct device *dev, uint32_t cpi, 
@@ -392,6 +543,9 @@ static int pmw3610_set_cpi(const struct device *dev, uint32_t cpi,
     uint8_t addr[] = {0x7F, PMW3610_REG_RES_STEP, 0x7F};
     uint8_t data[] = {0xFF, value,                0x00};
 
+    struct pixart_data *drv_data = dev->data;
+    k_mutex_lock(&drv_data->spi_mutex, K_FOREVER);
+
 	pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
 	k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
 
@@ -404,6 +558,7 @@ static int pmw3610_set_cpi(const struct device *dev, uint32_t cpi,
         }
     }
     pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
+    k_mutex_unlock(&drv_data->spi_mutex);
 
     if (err) {
         LOG_ERR("Failed to set CPI");
@@ -651,14 +806,31 @@ static void pmw3610_async_init(struct k_work *work) {
 
     data->err = async_init_fn[data->async_init_step](dev);
     if (data->err) {
-        LOG_ERR("PMW3610 initialization failed in step %d", data->async_init_step);
+        if (data->init_retries < PMW3610_INIT_STEP_RETRY_COUNT) {
+            data->init_retries++;
+            LOG_ERR("PMW3610 initialization failed in step %d, retrying (%d/%d)",
+                    data->async_init_step, data->init_retries, PMW3610_INIT_STEP_RETRY_COUNT);
+            k_work_schedule(&data->init_work, K_MSEC(100));
+        } else {
+            LOG_ERR("PMW3610 initialization failed in step %d; restarting in %d ms",
+                    data->async_init_step, CONFIG_PMW3610_ALT_INIT_RETRY_BACKOFF_MS);
+            data->init_retries = 0;
+            data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
+            k_work_schedule(&data->init_work, K_MSEC(CONFIG_PMW3610_ALT_INIT_RETRY_BACKOFF_MS));
+        }
     } else {
+        data->init_retries = 0;
         data->async_init_step++;
 
         if (data->async_init_step == ASYNC_INIT_STEP_COUNT) {
             data->ready = true; // sensor is ready to work
             LOG_INF("PMW3610 initialized");
-            pmw3610_set_interrupt(dev, true);
+            if (pmw3610_set_interrupt(dev, true)) {
+                LOG_ERR("Failed to enable PMW3610 interrupt; restarting init");
+                data->ready = false;
+                data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
+                k_work_schedule(&data->init_work, K_MSEC(100));
+            }
         } else {
             k_work_schedule(&data->init_work, K_MSEC(async_init_delay[data->async_init_step]));
         }
@@ -681,9 +853,53 @@ static int pmw3610_report_data(const struct device *dev) {
 
 	int err = pmw3610_read(dev, PMW3610_REG_MOTION_BURST, buf, PMW3610_BURST_SIZE);
     if (err) {
+        data->report_error_count++;
+        LOG_WRN("Motion read failed (%d/%d): %d", data->report_error_count,
+                PMW3610_REPORT_ERROR_RECOVERY_COUNT, err);
+        if (data->report_error_count >= PMW3610_REPORT_ERROR_RECOVERY_COUNT) {
+            pmw3610_begin_recovery(data);
+        }
         return err;
     }
     // LOG_HEXDUMP_DBG(buf, PMW3610_BURST_SIZE, "buf");
+
+    if (unlikely(buf[0] & PMW3610_MOTION_FAULT)) {
+        LOG_WRN("Sensor fault detected");
+        pmw3610_begin_recovery(data);
+        return -EIO;
+    }
+
+    if (!(buf[0] & PMW3610_MOTION_MOT)) {
+        /* No valid motion in this frame: never use its X/Y bytes. */
+        int irq_active = gpio_pin_get_dt(&config->irq_gpio);
+        if (irq_active < 0) {
+            pmw3610_begin_recovery(data);
+            return irq_active;
+        }
+        if (irq_active) {
+            int64_t irq_now = k_uptime_get();
+            if (data->no_motion_irq_count < UINT8_MAX) {
+                data->no_motion_irq_count++;
+            }
+            if (data->no_motion_irq_since_ms == 0) {
+                data->no_motion_irq_since_ms = irq_now;
+            }
+            if (data->no_motion_irq_count >= PMW3610_NO_MOTION_IRQ_RECOVERY_COUNT &&
+                irq_now - data->no_motion_irq_since_ms >= CONFIG_PMW3610_ALT_STUCK_IRQ_TIME_MS) {
+                LOG_ERR("Stuck PMW3610 motion IRQ");
+                pmw3610_begin_recovery(data);
+                return -EIO;
+            }
+            return -EAGAIN;
+        }
+        data->report_error_count = 0;
+        data->no_motion_irq_count = 0;
+        data->no_motion_irq_since_ms = 0;
+        return 0;
+    }
+    data->report_error_count = 0;
+    data->no_motion_irq_count = 0;
+    data->no_motion_irq_since_ms = 0;
 
 // 12-bit two's complement value to int16_t
 // adapted from https://stackoverflow.com/questions/70802306/convert-a-12-bit-signed-number-in-c
@@ -692,6 +908,32 @@ static int pmw3610_report_data(const struct device *dev) {
     int16_t x = TOINT16((buf[PMW3610_X_L_POS] + ((buf[PMW3610_XY_H_POS] & 0xF0) << 4)), 12);
     int16_t y = TOINT16((buf[PMW3610_Y_L_POS] + ((buf[PMW3610_XY_H_POS] & 0x0F) << 8)), 12);
     LOG_DBG("x/y: %d/%d", x, y);
+
+    /*
+     * A successful SPI transfer can still carry a corrupted sample. Reject
+     * implausibly large single-frame deltas, and drop anything accumulated
+     * before them so it cannot escape later as a jump.
+     */
+    if (abs(x) >= config->max_motion_delta || abs(y) >= config->max_motion_delta) {
+        LOG_WRN("Extreme motion delta (x:%d, y:%d), discarded", x, y);
+        data->dx = 0;
+        data->dy = 0;
+        pmw3610_stop_inertia(data);
+        pmw3610_reset_gesture_velocity(data);
+        pmw3610_reset_micro_motion(data);
+#if CONFIG_PMW3610_ALT_REPORT_INTERVAL_MIN > 0
+        data->last_smp_time = now;
+#endif
+        return 0;
+    }
+
+    if (config->motion_threshold > 0 && abs(x) <= config->motion_threshold &&
+        abs(y) <= config->motion_threshold) {
+        x = 0;
+        y = 0;
+    }
+
+    pmw3610_apply_low_speed_stabilizer(dev, &x, &y);
 
 #ifdef CONFIG_PMW3610_ALT_SMART_ALGORITHM
     int16_t shutter = ((int16_t)(buf[PMW3610_SHUTTER_H_POS] & 0x01) << 8) 
@@ -726,9 +968,11 @@ static int pmw3610_report_data(const struct device *dev) {
     }
 #endif
 
-    // fetch report value
-    int16_t rx = (int16_t)CLAMP(data->dx, INT16_MIN, INT16_MAX);
-    int16_t ry = (int16_t)CLAMP(data->dy, INT16_MIN, INT16_MAX);
+    // fetch report value; excess beyond max-report-delta is discarded, not deferred
+    int16_t rx = (int16_t)CLAMP(data->dx, -(int64_t)config->max_report_delta,
+                                (int64_t)config->max_report_delta);
+    int16_t ry = (int16_t)CLAMP(data->dy, -(int64_t)config->max_report_delta,
+                                (int64_t)config->max_report_delta);
 
     if (pmw3610_vertical_scroll_direction_is_inverted(dev)) {
         if (config->vertical_scroll_uses_x_axis) {
@@ -781,14 +1025,32 @@ static void pmw3610_gpio_callback(const struct device *gpiob, struct gpio_callba
     struct pixart_data *data = CONTAINER_OF(cb, struct pixart_data, irq_gpio_cb);
     const struct device *dev = data->dev;
     pmw3610_set_interrupt(dev, false);
-    k_work_submit(&data->trigger_work);
+    k_work_reschedule(&data->trigger_work, K_NO_WAIT);
 }
 
 static void pmw3610_work_callback(struct k_work *work) {
-    struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, trigger_work);
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct pixart_data *data = CONTAINER_OF(dwork, struct pixart_data, trigger_work);
     const struct device *dev = data->dev;
-    pmw3610_report_data(dev);
-    pmw3610_set_interrupt(dev, true);
+    int err = pmw3610_report_data(dev);
+
+    /*
+     * After a recovery has started, data->ready is false and the IRQ must stay
+     * off until init finishes; re-enabling a level IRQ here would loop.
+     */
+    if (!data->ready) {
+        return;
+    }
+
+    if (err == -EAGAIN) {
+        /* IRQ asserted without MOT: re-check shortly instead of spinning. */
+        k_work_reschedule(&data->trigger_work, K_MSEC(PMW3610_IRQ_RECHECK_DELAY_MS));
+        return;
+    }
+
+    if (pmw3610_set_interrupt(dev, true)) {
+        pmw3610_begin_recovery(data);
+    }
 }
 
 static int pmw3610_init_irq(const struct device *dev) {
@@ -843,7 +1105,8 @@ static int pmw3610_init(const struct device *dev) {
     data->sw_smart_flag = false;
 
     // init trigger handler work
-    k_work_init(&data->trigger_work, pmw3610_work_callback);
+    k_mutex_init(&data->spi_mutex);
+    k_work_init_delayable(&data->trigger_work, pmw3610_work_callback);
     k_work_init_delayable(&data->inertia_work, pmw3610_inertia_work_callback);
 
     // init irq routine
@@ -956,7 +1219,7 @@ static const struct sensor_driver_api pmw3610_driver_api = {
     PMW3610_DECLARE_INERTIAL_LAYERS(n)                                         \
     static struct pixart_data data##n;                                         \
     static const struct pixart_config config##n = {                            \
-		.spi = SPI_DT_SPEC_INST_GET(n, PMW3610_SPI_MODE, 0),		                   \
+		.spi = SPI_DT_SPEC_INST_GET(n, PMW3610_SPI_MODE, T_CS_HOLD_DELAY_US),		                   \
         .irq_gpio = GPIO_DT_SPEC_INST_GET(n, irq_gpios),                       \
         .cpi = DT_PROP(DT_DRV_INST(n), cpi),                                   \
         .swap_xy = DT_PROP(DT_DRV_INST(n), swap_xy),                           \
@@ -967,6 +1230,14 @@ static const struct sensor_driver_api pmw3610_driver_api = {
         .y_input_code = DT_PROP(DT_DRV_INST(n), y_input_code),                 \
         .force_awake = DT_PROP(DT_DRV_INST(n), force_awake),                   \
         .force_awake_4ms_mode = DT_PROP(DT_DRV_INST(n), force_awake_4ms_mode), \
+        .motion_threshold = DT_PROP(DT_DRV_INST(n), motion_threshold),         \
+        .max_motion_delta = DT_PROP(DT_DRV_INST(n), max_motion_delta),         \
+        .max_report_delta = DT_PROP(DT_DRV_INST(n), max_report_delta),         \
+        .low_speed_stabilizer = DT_PROP(DT_DRV_INST(n), low_speed_stabilizer), \
+        .low_speed_stabilizer_threshold =                                      \
+            DT_PROP(DT_DRV_INST(n), low_speed_stabilizer_threshold),           \
+        .low_speed_stabilizer_timeout_ms =                                     \
+            DT_PROP(DT_DRV_INST(n), low_speed_stabilizer_timeout_ms),          \
         .inertial_scroll = DT_PROP(DT_DRV_INST(n), inertial_scroll),           \
         .scroll_direction_toggle =                                             \
             DT_PROP(DT_DRV_INST(n), scroll_direction_toggle),                  \

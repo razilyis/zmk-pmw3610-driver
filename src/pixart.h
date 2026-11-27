@@ -28,7 +28,21 @@ struct pixart_data {
     bool                         sw_smart_flag; // for pmw3610 smart algorithm
 
     struct gpio_callback         irq_gpio_cb; // motion pin irq callback
-    struct k_work                trigger_work; // realtrigger job
+    struct k_work_delayable      trigger_work; // realtrigger job
+
+    struct k_mutex               spi_mutex; // serializes multi-transfer SPI sequences
+    uint8_t                      report_error_count; // consecutive motion read failures
+    uint8_t                      no_motion_irq_count; // IRQ active without MOT data
+    int64_t                      no_motion_irq_since_ms;
+    uint8_t                      init_retries;
+
+    // low-speed stabilizer state
+    int16_t                      micro_x_pending;
+    int16_t                      micro_y_pending;
+    int8_t                       micro_x_direction;
+    int8_t                       micro_y_direction;
+    int64_t                      micro_x_last_motion_ms;
+    int64_t                      micro_y_last_motion_ms;
 
     struct k_work_delayable      init_work; // the work structure for delayable init steps
     int                          async_init_step;
@@ -60,6 +74,12 @@ struct pixart_config {
     uint16_t y_input_code;
     bool force_awake;
     bool force_awake_4ms_mode;
+    uint16_t motion_threshold;
+    uint16_t max_motion_delta;
+    uint16_t max_report_delta;
+    bool low_speed_stabilizer;
+    uint16_t low_speed_stabilizer_threshold;
+    uint16_t low_speed_stabilizer_timeout_ms;
     bool inertial_scroll;
     bool scroll_direction_toggle;
     uint16_t inertial_scroll_decay_pct;
