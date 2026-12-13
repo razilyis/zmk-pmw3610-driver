@@ -1,5 +1,13 @@
 # Development History
 
+## 2026-12-13
+
+### Keep slow motion precise with motion-threshold
+
+- `0e4e0f7` made `motion-threshold` active again, and it discarded every sample whose X and Y were both at or below the threshold. With the default of 1, slow trackball motion (single counts) was thrown away, so low-speed precision got worse.
+- Sub-threshold samples are now held per axis and released with their full distance once the same direction exceeds the threshold. Held motion is dropped on a direction reversal or after `motion-threshold-timeout-ms` (new, default 500 ms) without motion, so back-and-forth jitter and isolated drift counts still do not reach the host.
+- Runaway safeguards from `0e4e0f7` (SPI timing, MOT/FAULT checks, max-motion-delta, recovery) are unchanged.
+
 ## 2026-11-27
 
 ### Restore runaway safeguards on Dev-v0.4_inertial-scroll

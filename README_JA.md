@@ -120,7 +120,8 @@ CONFIG_PMW3610_ALT_SMART_ALGORITHM=y
 | `evt-type` | int | (必須) | 入力イベント種別（`INPUT_EV_REL` など） |
 | `x-input-code` | int | (必須) | X 軸の入力コード |
 | `y-input-code` | int | (必須) | Y 軸の入力コード |
-| `motion-threshold` | int | 1 | ドリフトフィルタ閾値。XとYの絶対値が両方ともこの値以下のサンプルを破棄。`0` で無効 |
+| `motion-threshold` | int | 1 | ドリフトフィルタ閾値。XとYの絶対値が両方ともこの値以下のサンプルは軸ごとに保留し、同じ方向に閾値を超えたら距離を失わずにまとめて送る。逆方向の動きか一定時間の停止で保留分を破棄。`0` で無効 |
+| `motion-threshold-timeout-ms` | int | 500 | 動きが止まってからこの時間が過ぎると `motion-threshold` の保留分を破棄 |
 | `max-motion-delta` | int | 512 | XまたはYの絶対値がこの値以上の単発サンプルを破棄し、異常なカーソルジャンプを防ぐ（1〜2048） |
 | `max-report-delta` | int | 2047 | 蓄積後に1レポートで送る絶対値を制限（1〜2047） |
 | `swap-xy` | boolean | — | XY 軸を入れ替える |

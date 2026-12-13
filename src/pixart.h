@@ -44,6 +44,11 @@ struct pixart_data {
     int64_t                      micro_x_last_motion_ms;
     int64_t                      micro_y_last_motion_ms;
 
+    // motion-threshold state: sub-threshold motion held until confirmed
+    int16_t                      drift_x_pending;
+    int16_t                      drift_y_pending;
+    int64_t                      drift_last_motion_ms;
+
     struct k_work_delayable      init_work; // the work structure for delayable init steps
     int                          async_init_step;
 
@@ -75,6 +80,7 @@ struct pixart_config {
     bool force_awake;
     bool force_awake_4ms_mode;
     uint16_t motion_threshold;
+    uint16_t motion_threshold_timeout_ms;
     uint16_t max_motion_delta;
     uint16_t max_report_delta;
     bool low_speed_stabilizer;

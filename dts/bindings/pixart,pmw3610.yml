@@ -17,8 +17,16 @@ properties:
     type: int
     default: 1
     description: |
-      Ignore X/Y motion deltas whose absolute values are both at or below this
-      threshold. Set to 0 to disable drift filtering.
+      Drift filter. Samples whose X and Y are both at or below this threshold
+      are held per axis instead of being sent, and released (with their full
+      distance) once motion in the same direction exceeds the threshold.
+      Held motion is dropped on a direction reversal or after
+      motion-threshold-timeout-ms without motion. Set to 0 to disable.
+  motion-threshold-timeout-ms:
+    type: int
+    default: 500
+    description: |
+      Idle time after which motion held by motion-threshold is dropped.
   max-motion-delta:
     type: int
     default: 512

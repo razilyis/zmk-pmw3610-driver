@@ -171,6 +171,67 @@ static void pmw3610_reset_micro_motion(struct pixart_data *data) {
   data->micro_y_last_motion_ms = 0;
   data->micro_x_direction = 0;
   data->micro_y_direction = 0;
+  data->drift_x_pending = 0;
+  data->drift_y_pending = 0;
+  data->drift_last_motion_ms = 0;
+}
+
+static int16_t pmw3610_drift_axis(int16_t value, int16_t *pending,
+                                  uint16_t threshold, bool small) {
+  if (value == 0) {
+    return 0;
+  }
+
+  /* A reversal cancels what was held: back-and-forth jitter never escapes. */
+  if ((*pending > 0 && value < 0) || (*pending < 0 && value > 0)) {
+    *pending = 0;
+  }
+
+  if (!small) {
+    int16_t out = value + *pending;
+    *pending = 0;
+    return out;
+  }
+
+  *pending += value;
+  if (abs(*pending) <= threshold) {
+    return 0;
+  }
+
+  int16_t out = *pending;
+  *pending = 0;
+  return out;
+}
+
+/*
+ * Drift filter. Sub-threshold samples are held per axis instead of being
+ * discarded, and released once the same direction exceeds the threshold, so
+ * slow deliberate motion keeps its full distance. Held motion is dropped on a
+ * direction reversal or after motion-threshold-timeout-ms without motion,
+ * which is what removes isolated drift counts.
+ */
+static void pmw3610_apply_motion_threshold(const struct device *dev,
+                                           int16_t *x, int16_t *y, int64_t now) {
+  struct pixart_data *data = dev->data;
+  const struct pixart_config *config = dev->config;
+  uint16_t threshold = config->motion_threshold;
+
+  if (threshold == 0) {
+    return;
+  }
+
+  if (data->drift_last_motion_ms > 0 &&
+      now - data->drift_last_motion_ms > config->motion_threshold_timeout_ms) {
+    data->drift_x_pending = 0;
+    data->drift_y_pending = 0;
+  }
+  if (*x != 0 || *y != 0) {
+    data->drift_last_motion_ms = now;
+  }
+
+  bool small = abs(*x) <= threshold && abs(*y) <= threshold;
+  *x = pmw3610_drift_axis(*x, &data->drift_x_pending, threshold, small);
+  *y = pmw3610_drift_axis(*y, &data->drift_y_pending, threshold, small);
 }
 
 /*
@@ -927,11 +988,7 @@ static int pmw3610_report_data(const struct device *dev) {
         return 0;
     }
 
-    if (config->motion_threshold > 0 && abs(x) <= config->motion_threshold &&
-        abs(y) <= config->motion_threshold) {
-        x = 0;
-        y = 0;
-    }
+    pmw3610_apply_motion_threshold(dev, &x, &y, k_uptime_get());
 
     pmw3610_apply_low_speed_stabilizer(dev, &x, &y);
 
@@ -1231,6 +1288,8 @@ static const struct sensor_driver_api pmw3610_driver_api = {
         .force_awake = DT_PROP(DT_DRV_INST(n), force_awake),                   \
         .force_awake_4ms_mode = DT_PROP(DT_DRV_INST(n), force_awake_4ms_mode), \
         .motion_threshold = DT_PROP(DT_DRV_INST(n), motion_threshold),         \
+        .motion_threshold_timeout_ms =                                         \
+            DT_PROP(DT_DRV_INST(n), motion_threshold_timeout_ms),              \
         .max_motion_delta = DT_PROP(DT_DRV_INST(n), max_motion_delta),         \
         .max_report_delta = DT_PROP(DT_DRV_INST(n), max_report_delta),         \
         .low_speed_stabilizer = DT_PROP(DT_DRV_INST(n), low_speed_stabilizer), \
